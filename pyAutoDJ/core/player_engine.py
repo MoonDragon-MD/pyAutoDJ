@@ -96,40 +96,77 @@ class PlayerEngine:
         return state in (vlc.State.Playing, vlc.State.Opening, vlc.State.Buffering)
     
     def load(self, player, path):
-        if self.use_separate_vlc:
-            instance_to_use = self.instanceA if player == self.playerA else self.instanceB
-        else:
-            instance_to_use = self.instance
-            
-        media = instance_to_use.media_new(path)
-        player.set_media(media)
-        if not media:
-            print(f"⚠️ Errore caricamento: {path}")
+        try:
+            if self.use_separate_vlc:
+                instance_to_use = (
+                    self.instanceA if player == self.playerA else self.instanceB
+                )
+            else:
+                instance_to_use = self.instance
+
+            media = instance_to_use.media_new(path)
+            if media is None:
+                print(f"⚠️ Errore caricamento: {path}")
+                return False
+
+            player.set_media(media)
+            return True
+
+        except Exception as e:
+            print(f"⚠️ Errore caricamento {path}: {e}")
+            return False
 
     def stop_all(self):
         self.playerA.stop()
         self.playerB.stop()
 
     def prepare(self, player, path, timeout_ms=3000):
-        # FIX: l'equalizer persiste sul player anche dopo set_media:
-        # smontiamo sempre un EQ rimasto appeso da un FX precedente
-        if getattr(player, "equalizer", None) is not None:
-            try:
-                player.set_equalizer(None)
-            except Exception:
-                pass
-            player.equalizer = None
+        """Prepara in mute il player; restituisce False se VLC non è pronto."""
+        try:
+            if getattr(player, "equalizer", None) is not None:
+                try:
+                    player.set_equalizer(None)
+                except Exception:
+                    pass
+                player.equalizer = None
 
-        self.load(player, path)
-        player.audio_set_volume(0)
-        player.play()
+            if not self.load(player, path):
+                return False
 
-        start = time.time()
-        while time.time() - start < timeout_ms / 1000:
-            if player.get_state() == vlc.State.Playing:
-                player.audio_set_volume(0)
-                player.pause()          # Congela il decode, sessione WASAPI già aperta
-                return True
-            time.sleep(0.05)
-        player.audio_set_volume(0)
+            player.audio_set_volume(0)
+
+            # Avvia una sola volta: nel ciclo controlliamo soltanto lo stato.
+            if player.play() == -1:
+                raise RuntimeError("VLC non è riuscito ad avviare il player")
+
+            deadline = time.monotonic() + timeout_ms / 1000.0
+
+            while time.monotonic() < deadline:
+                state = player.get_state()
+
+                if state == vlc.State.Playing:
+                    player.audio_set_volume(0)
+                    player.pause()
+                    player.audio_set_volume(0)
+                    return True
+
+                if state == vlc.State.Error:
+                    break
+
+                time.sleep(0.05)
+
+        except Exception as e:
+            print(f"⚠️ Errore durante la preparazione del player: {e}")
+
+        # Timeout o errore: lascia il deck inattivo fermo e muto.
+        try:
+            player.stop()
+        except Exception:
+            pass
+
+        try:
+            player.audio_set_volume(0)
+        except Exception:
+            pass
+
         return False

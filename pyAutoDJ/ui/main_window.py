@@ -103,12 +103,12 @@ class AutoDJWindow(QWidget):
 
     # Durata del crossfade (prima era ~8s in teoria, ma il tick counter la accorciava di fatto)
     FADE_DURATION_MS = 6200   
-	
+    
     # Ramp dell'FX: 80ms x 25 step ≈ 2 secondi di crescendo dell'effetto.
     # Aumentare FX_RAMP_STEPS per un effetto piu' lungo e morbido.
     FX_RAMP_STEP_MS = 80
     FX_RAMP_STEPS = 25
-	
+    
     # Rilascio progressivo EQ: 100ms x 25 step ≈ 2.5s di sfumatura
     # dell'effetto negli ultimi secondi di vita del brano.
     EQ_RELEASE_STEP_MS = 100
@@ -225,7 +225,7 @@ class AutoDJWindow(QWidget):
             return
 
         self.random_fade(force=True)
-		
+        
     def _handle_playlist_end(self):
         """Fine playlist: loop automatico, domanda, o stop."""
         if getattr(self, "loop_playlist", False):
@@ -252,9 +252,35 @@ class AutoDJWindow(QWidget):
         elif clicked is restart_btn:
             self._restart_playlist()
         else:
-            # Stop definitivo
-            self.players.stop_all()
+            # Stop definitivo della playlist
             self.is_playing = False
+            self.monitor.stop()
+            self._cancel_pending_match()
+            self._stop_fx_ramp()
+            self._stop_eq_release()
+
+            # Annulla eventuale timer di fade
+            fade_timer = getattr(self, "fade_timer", None)
+            if fade_timer is not None:
+                fade_timer.stop()
+                fade_timer.deleteLater()
+                self.fade_timer = None
+
+            # Ferma entrambi i player e azzera i volumi
+            self.players.stop_all()
+            for player in (self.players.playerA, self.players.playerB):
+                try:
+                    player.audio_set_volume(0)
+                except Exception:
+                    pass
+
+            # Ferma le animazioni e disattiva entrambi i deck
+            for deck in (self.deckA, self.deckB):
+                deck.vinyl.set_spinning(False)
+                deck.tonearm.set_tonearm_active(False)
+                deck.set_active(False)
+                deck.fader.set_level(0.0)
+
             self.controls.set_play_button_text(False)
 
     def _restart_playlist(self):
@@ -308,7 +334,12 @@ class AutoDJWindow(QWidget):
 
         print(f"Trovati {len(files_to_load)} file audio da caricare")
 
-        self.loading_total += len(files_to_load)
+        # Contatori del lotto appena aggiunto, non cumulativi.
+        self.loading_total = len(files_to_load)
+        self.loading_done = 0
+
+        # Permette di ricostruire la playlist dopo l'analisi di questo lotto.
+        self.dtw_worker_started = False
         self.loading_done = 0
         self.pending_waveforms = len(files_to_load)
 
@@ -451,6 +482,10 @@ class AutoDJWindow(QWidget):
 
     def playlist_ready(self, playlist):
         self.playlist = playlist
+
+        # Una nuova playlist completa è pronta: da fermo si riparte dall'inizio.
+        if not self.is_playing:
+            self.current_index = 0 if playlist else -1
         
         # Aggiorna la lista nella GUI con l'ordine DTW
         self.playlistWidget.clear()
@@ -464,6 +499,10 @@ class AutoDJWindow(QWidget):
         if hasattr(self.controls, 'taskLabel'):
             self.controls.taskLabel.setText(f"Playlist DTW pronta ({len(playlist)} tracce)")
             QTimer.singleShot(1500, self.clear_task_status)
+            
+        self.playlistWidget.set_current_track(
+            self.current_index if self.is_playing else -1
+        )
 
     def toggle_play(self):
         # ✅ SE PLAYLIST VUOTA, MOSTRA UN MESSAGGIO
@@ -498,6 +537,7 @@ class AutoDJWindow(QWidget):
                 QTimer.singleShot(50, lambda: player.set_time(start_trim))
 
             player.play()
+            self.playlistWidget.set_current_track(self.current_index)
 
             # Riavvia il timer di monitoraggio
             self.monitor.start(15)
@@ -566,14 +606,12 @@ class AutoDJWindow(QWidget):
                 self.fade_timer = None
 
             player.pause()
-            
-            # Aggiorna UI
-            if self.players._current == "A":
-                self.deckA.vinyl.set_spinning(False)
-                self.deckA.tonearm.set_tonearm_active(False)
-            else:
-                self.deckB.vinyl.set_spinning(False)
-                self.deckB.tonearm.set_tonearm_active(False)
+
+            # Ferma le animazioni di entrambi i deck.
+            # Durante un fade possono essere in movimento tutti e due.
+            for deck in (self.deckA, self.deckB):
+                deck.vinyl.set_spinning(False)
+                deck.tonearm.set_tonearm_active(False)
 
             self.is_playing = False
             self.controls.set_play_button_text(False)
@@ -617,8 +655,8 @@ class AutoDJWindow(QWidget):
         """)
 
     def random_fade(self, force=False):
-        """Esegue il fade (sia manuale che automatico)"""
-        if self.fade_running and not force:
+        """Esegue il fade (sia manuale che automatico)."""
+        if self.fade_running:
             print("⚠️ Fade già in corso, ignorato")
             return
 
@@ -680,9 +718,18 @@ class AutoDJWindow(QWidget):
         inactive = self.players.inactive_player()
 
         if getattr(self, "prewarmed_path", None) != next_track["path"]:
-            # Non preriscaldata (es. fade manuale a brano appena iniziato):
+            prepared = self.players.prepare(inactive, next_track["path"])
+
+            if not prepared:
+                print("⚠️ Impossibile preparare il deck entrante")
+                self.fade_running = False
+                try:
+                    inactive.stop()
+                    inactive.audio_set_volume(0)
+                except Exception:
+                    pass
+                return
             # apre la sessione audio adesso
-            self.players.prepare(inactive, next_track["path"])
             self.prewarmed_path = next_track["path"]
         else:
             # Già preriscaldata da monitor_playback: sessione già aperta,
@@ -701,20 +748,18 @@ class AutoDJWindow(QWidget):
         except Exception:
             pass
 
-        # ===================== FX IN RAMPA SUL BRANO ENTRANTE =====================
-        # L'FX viene agganciato quando il brano entrante è già udibile (~30% volume)
-        # invece che a 150ms dall'inizio (dove è ancora quasi muto).
-        # Il ritardo è proporzionale alla durata del fade.
+        # ===================== Applica effetti FX =====================
+        # Applica l'FX mentre il deck entrante è ancora in pausa e muto,
+        # prima che inizi a suonare e quindi prima che il volume salga.
         if self.fx_enabled:
-            fx_delay = int(self.FADE_DURATION_MS * 0.15)  # ~930ms a 6200ms fade
-            QTimer.singleShot(fx_delay, lambda: self.apply_random_fx(inactive))
-			
-        # Riattiva la riproduzione del deck entrante (era in pausa dal pre-warm):
-        # partirà dal punto di ingresso, a volume 0
+            self.apply_random_fx(inactive)
+
+        # Avvia il deck entrante a volume zero.
         try:
+            inactive.audio_set_volume(0)
             inactive.play()
-        except Exception:
-            pass
+        except Exception as e:
+            print(f"⚠️ Errore avvio deck entrante: {e}")
 
         # ===================== AVVIA IL CROSSFADE =====================
         if getattr(self, "fade_timer", None) is not None:
@@ -736,6 +781,12 @@ class AutoDJWindow(QWidget):
         self.fade_timer = QTimer()
         self.fade_timer.timeout.connect(lambda: self._fade_step(active, inactive))
         self.fade_timer.start(20)
+        # Avvia le animazioni del deck entrante insieme al fade.
+        # Il deck attivo continua già a girare.
+        incoming_deck = self.deckB if self.players._current == "A" else self.deckA
+
+        incoming_deck.vinyl.set_spinning(True)
+        incoming_deck.tonearm.set_tonearm_active(True)
 
     def _load_next_waveform(self, track, deck):
         """Carica waveform del prossimo brano con delay"""
@@ -744,92 +795,168 @@ class AutoDJWindow(QWidget):
         self.threadpool.start(wf)
 
     def _fade_step(self, a, b):
-        # fade_elapsed è già inizializzato in random_fade,
-        t = min(1.0, self.fade_elapsed.elapsed() / self.FADE_DURATION_MS)
+        """Aggiorna il crossfade e completa il passaggio al deck entrante."""
 
-        # === CURVA EQUAL-POWER (mixer DJ) ===
-        # out: cos(πt/2) scende dolcemente, in: sin(πt/2) sale,
-        # la somma delle potenze resta ~costante durante il crossfade.
+        # Ignora callback tardivi, per esempio dopo una pausa o dopo uno switch.
+        if (
+            not self.fade_running
+            or not hasattr(self, "fade_elapsed")
+            or a is not self.players.active_player()
+            or b is not self.players.inactive_player()
+        ):
+            return
+
+        t = min(
+            1.0,
+            self.fade_elapsed.elapsed() / float(self.FADE_DURATION_MS)
+        )
+
+        # Curva equal-power:
+        # il volume del deck uscente scende, quello del deck entrante sale.
         angle = (math.pi / 2.0) * t
         av = int(round(100 * math.cos(angle)))
         bv = int(round(100 * math.sin(angle)))
 
-        # === Mixer GUI (aggiornato ogni 2 tick, basta e avanza) ===
+        # Aggiorna i controlli grafici a tick alterni.
         self._gui_tick = getattr(self, "_gui_tick", 0) + 1
         if self._gui_tick % 2 == 0:
-            if self.players._current == "A":
-                self.deckA.fader.set_level(av / 100.0)
-                self.deckB.fader.set_level(bv / 100.0)
-                ln = a.get_length()
-                if ln > 0:
-                    self.deckA.waveform.set_position(max(0.0, min(1.0, a.get_time() / ln)))
-            else:
-                self.deckB.fader.set_level(av / 100.0)
-                self.deckA.fader.set_level(bv / 100.0)
-                ln = a.get_length()
-                if ln > 0:
-                    self.deckB.waveform.set_position(max(0.0, min(1.0, a.get_time() / ln)))
+            try:
+                if self.players._current == "A":
+                    self.deckA.fader.set_level(av / 100.0)
+                    self.deckB.fader.set_level(bv / 100.0)
 
-        # === Volumi reali: chiama VLC SOLO se il valore è cambiato ===
+                    length = a.get_length()
+                    if length > 0:
+                        position = a.get_time() / length
+                        self.deckA.waveform.set_position(
+                            max(0.0, min(1.0, position))
+                        )
+                else:
+                    self.deckB.fader.set_level(av / 100.0)
+                    self.deckA.fader.set_level(bv / 100.0)
+
+                    length = a.get_length()
+                    if length > 0:
+                        position = a.get_time() / length
+                        self.deckB.waveform.set_position(
+                            max(0.0, min(1.0, position))
+                        )
+            except Exception as e:
+                print(f"⚠️ Errore aggiornamento UI durante il fade: {e}")
+
+        # Aggiorna i volumi VLC solo quando il valore cambia.
         if av != getattr(self, "_last_av", -1):
-            a.audio_set_volume(av)
-            self._last_av = av
+            try:
+                a.audio_set_volume(av)
+                self._last_av = av
+            except Exception as e:
+                print(f"⚠️ Errore volume deck uscente: {e}")
 
         if bv != getattr(self, "_last_bv", -1):
-            b.audio_set_volume(bv)
-            self._last_bv = bv
+            try:
+                b.audio_set_volume(bv)
+                self._last_bv = bv
+            except Exception as e:
+                print(f"⚠️ Errore volume deck entrante: {e}")
 
-        # ===================== FINE FADE =====================
-        if t >= 1.0:
-            self.fade_timer.stop()
+        if t < 1.0:
+            return
 
-            # Pulizia timer
-            if hasattr(self, "fade_timer"):
-                self.fade_timer.deleteLater()
-                self.fade_timer = None
+        # Ferma e rimuove il timer prima di completare il cambio deck.
+        fade_timer = getattr(self, "fade_timer", None)
+        if fade_timer is not None:
+            fade_timer.stop()
+            fade_timer.deleteLater()
+            self.fade_timer = None
 
-            if hasattr(self, "fade_elapsed"):
-                del self.fade_elapsed
-            self._last_av = -1
-            self._last_bv = -1
+        del self.fade_elapsed
+        self._last_av = -1
+        self._last_bv = -1
 
-            self.controls.set_match_waiting(False)
+        # Ferma i timer degli effetti prima di pulire i player.
+        self._stop_fx_ramp()
+        self._stop_eq_release()
+        self.controls.set_match_waiting(False)
 
-            # FIX FX MUTED: 1) stop della traccia uscente PRIMA di smontare l'EQ.
-            # Rimuovere l'equalizer mentre l'altro player suona sulla stessa
-            # istanza ricostruisce l'aout e puo' lasciare il nuovo player muto.
+        # Ferma e azzera il deck uscente.
+        try:
             a.stop()
-            a.audio_set_volume(0)
+        except Exception as e:
+            print(f"⚠️ Errore arresto deck uscente: {e}")
 
-            if hasattr(a, "equalizer") and a.equalizer is not None:
+        try:
+            a.audio_set_volume(0)
+        except Exception:
+            pass
+
+        # Rimuove l'equalizzatore dal deck uscente, se presente.
+        if getattr(a, "equalizer", None) is not None:
+            try:
                 a.set_equalizer(None)
+            except Exception as e:
+                print(f"⚠️ Errore rimozione equalizzatore: {e}")
+            finally:
                 a.equalizer = None
 
-            # === AVANZA TRACCIA ===
-            self.current_index += 1
-            self.players.switch()
+        # Avanza di una traccia e commuta il deck attivo una sola volta.
+        self.current_index += 1
+        self.players.switch()
+        self.playlistWidget.set_current_track(self.current_index)
 
-            # Aggiorna GUI
-            self._update_inactive_deck_preview()
-            self.sync_decks_ui()
+        # Aggiorna la GUI dopo lo switch.
+        self.sync_decks_ui()
 
-            # Volume pieno sul nuovo attivo, ribadito dopo il settle dell'aout
+        if self.players._current == "A":
+            self.deckA.fader.set_level(1.0)
+            self.deckB.fader.set_level(0.0)
+        else:
+            self.deckB.fader.set_level(1.0)
+            self.deckA.fader.set_level(0.0)
+
+        self._update_inactive_deck_preview()
+
+        # b è ora il player attivo: imposta il volume pieno.
+        try:
             b.audio_set_volume(100)
-            QTimer.singleShot(250, lambda: b.audio_set_volume(100))
+        except Exception as e:
+            print(f"⚠️ Errore volume deck entrante: {e}")
 
-            # Reset stati
-            self.fade_running = False
-            self._fx_applied = False
-            self.pending_next_start = 0
-            self.prewarmed_path = None
-            self._stop_fx_ramp()
-            self._eq_release_started = False
-            self._stop_eq_release()
+        QTimer.singleShot(
+            250,
+            lambda player=b: player.audio_set_volume(100)
+        )
+		
+        # Gli FX servono solo durante il crossfade: neutralizza l'EQ
+        # sul deck entrante senza staccarlo dal player.
+        eq = getattr(b, "equalizer", None)
+        if eq is not None:
+            try:
+                for band in range(10):
+                    vlc.libvlc_audio_equalizer_set_amp_at_index(
+                        eq, 0.0, band
+                    )
 
-            # Precarica la traccia successiva
-            QTimer.singleShot(350, self._preload_next_track)
-            print("\n!! Fade completato !!\n")
-            #self.log_debug("Fade completato", separator=True)
+                vlc.libvlc_audio_equalizer_set_preamp(eq, 0.0)
+                b.set_equalizer(eq)
+
+                # Rimuovi i metadati dell'effetto temporaneo.
+                for attr in ("_fx_bands", "_fx_preamp"):
+                    if hasattr(b, attr):
+                        delattr(b, attr)
+
+            except Exception as e:
+                print(f"⚠️ Errore nel reset degli FX sul deck entrante: {e}")
+
+        # Ripristina lo stato del crossfade.
+        self._fx_applied = False
+        self.pending_next_start = 0
+        self.prewarmed_path = None
+        self._eq_release_started = False
+        self.fade_running = False
+
+        # Precarica il brano successivo, se disponibile.
+        QTimer.singleShot(350, self._preload_next_track)
+        print("\n!! Fade completato !!\n")
         
     def _preload_next_track(self):
 
@@ -903,61 +1030,58 @@ class AutoDJWindow(QWidget):
             self.threadpool.start(wf)
 
     def apply_random_fx(self, player):
+        """Applica un preset EQ una sola volta al player entrante."""
 
-        if not self.fx_enabled:
+        if not self.fx_enabled or not self.fade_running:
             return
 
-        # Controllo extra: assicurati che il fade sia ancora in corso
-        if not self.fade_running:
-            return
+        eq = None
 
         try:
-
-            player.equalizer = vlc.libvlc_audio_equalizer_new()
-            eq = player.equalizer
+            eq = vlc.libvlc_audio_equalizer_new()
+            if eq is None:
+                print("⚠️ Impossibile creare l'equalizzatore")
+                return
 
             effect = np.random.choice([
-                'reverb',
-                'echo',
-                'bass',
-                'lowpass',
-                'highpass',
-                'treble',
-                'boost'
+                "reverb",
+                "echo",
+                "bass",
+                "lowpass",
+                "highpass",
+                "treble",
+                "boost",
             ])
 
-            print(f"FX → {effect.upper()} (ramp progressivo)")
-
-            # ================= TARGET DEL PRESET =================
-            # Valori FINALI di banda (indice → dB) e preamp.
-            # Vengono raggiunti gradualmente dal ramp, non a scatto.
             bands = {i: 0.0 for i in range(10)}
             preamp = 0.0
 
-            if effect == 'reverb':
+            if effect == "reverb":
                 preamp = 7.5
                 bands[8] = 8.5
                 bands[9] = 9.5
 
-            elif effect == 'echo':
-                preamp = -5.0
-                bands[0] = -8.0
-                bands[1] = -6.0
+            elif effect == "echo":
+                preamp = -3.0
+                bands[0] = -6.0
+                bands[1] = -4.0
+                bands[8] = 2.0
+                bands[9] = 3.0
 
-            elif effect == 'bass':
+            elif effect == "bass":
                 preamp = 5.0
                 bands[0] = 14.0
                 bands[1] = 10.0
 
-            elif effect == 'lowpass':
+            elif effect == "lowpass":
                 for i in range(5, 10):
                     bands[i] = -13.0
 
-            elif effect == 'highpass':
-                for i in range(0, 4):
+            elif effect == "highpass":
+                for i in range(4):
                     bands[i] = -13.0
 
-            elif effect == 'boost':
+            elif effect == "boost":
                 preamp = 8.5
 
             else:  # treble
@@ -965,36 +1089,34 @@ class AutoDJWindow(QWidget):
                 bands[8] = 12.0
                 bands[9] = 11.0
 
-            # Registra lo stato e avvia la rampa
-            self._fx_eq = eq
-            self._fx_player = player
-            self._fx_bands = bands
-            self._fx_preamp = preamp
-            self._fx_effect_name = effect
-            self._fx_idx = 0
+            # Configura tutte le bande prima di collegare l'EQ al player.
+            for band, amplitude in bands.items():
+                vlc.libvlc_audio_equalizer_set_amp_at_index(
+                    eq, amplitude, band
+                )
 
-            # Memorizza i target anche sul player, per il rilascio a fine brano
+            vlc.libvlc_audio_equalizer_set_preamp(eq, preamp)
+
+            # Un solo collegamento dell'EQ, mentre il player è ancora muto.
+            result = player.set_equalizer(eq)
+            if result == -1:
+                raise RuntimeError("VLC non ha accettato l'equalizzatore")
+
+            player.equalizer = eq
             player._fx_bands = dict(bands)
             player._fx_preamp = preamp
 
-            if getattr(self, "fx_ramp_timer", None) is not None:
-                self.fx_ramp_timer.stop()
-                self.fx_ramp_timer.deleteLater()
-
-            # ========== MODIFICA: RAMP DURATA COME FADE ==========
-            # La rampa dell'FX dura esattamente quanto il fade,
-            # così l'effetto cresce insieme al volume del brano entrante.
-            self.fx_ramp_timer = QTimer(self)
-            self.fx_ramp_timer.timeout.connect(self._fx_ramp_step)
-            self.FX_RAMP_STEPS = self.FADE_DURATION_MS // self.FX_RAMP_STEP_MS
-            self.fx_ramp_timer.start(self.FX_RAMP_STEP_MS)
-            # ====================================================
+            print(f"FX → {effect.upper()}")
 
         except Exception as e:
-            print("FX Error:", e)
-            if hasattr(player, "equalizer"):
+            print(f"FX Error: {e}")
+
+            try:
                 player.set_equalizer(None)
-                player.equalizer = None
+            except Exception:
+                pass
+
+            player.equalizer = None
 
     def _fx_ramp_step(self):
         """Applica le bande EQ in crescendo: niente salti di loudness"""
@@ -1034,7 +1156,7 @@ class AutoDJWindow(QWidget):
             self.fx_ramp_timer.stop()
             self.fx_ramp_timer.deleteLater()
             self.fx_ramp_timer = None
-			
+            
     def _release_active_eq(self):
         """Rilascio progressivo dell'EQ sul player attivo: l'effetto
         sfuma con il brano invece di essere smontato di colpo."""
@@ -1131,74 +1253,68 @@ class AutoDJWindow(QWidget):
     
     def monitor_playback(self):
         """
-        Timer che corre ogni 15ms per monitorare lo stato della riproduzione.
-        Gestisce:
-        1. Aggiornamento visuale della waveform (playhead).
-        2. Calcolo del tempo restante.
-        3. Trigger automatici per il fade (Smart Fade, Safety Fade, ecc.).
+        Monitora la riproduzione, aggiorna la waveform e gestisce i fade.
+        L'ultima traccia non avvia un fade: il popup appare solo quando
+        VLC segnala la fine o il tempo raggiunge la durata effettiva del file.
         """
-        
-        # 1. Controllo base: se non stiamo suonando o c'è già un fade in corso, esci subito
+
+        # Non intervenire se la riproduzione è ferma o un fade è in corso.
         if not self.is_playing or self.fade_running:
             return
 
-        # 2. Accesso sicuro alla playlist (lock thread)
+        # Legge la traccia corrente e l'eventuale successiva.
         with self.playlist_lock:
             # Verifica che l'indice corrente sia valido
             if self.current_index < 0 or self.current_index >= len(self.playlist):
                 return
-            
-            track = self.playlist[self.current_index]
-            # Ottieni la traccia successiva se esiste
-            next_track = self.playlist[self.current_index + 1] if self.current_index + 1 < len(self.playlist) else None
 
-        # 3. Gestione fine playlist
-        if not next_track:
-            self._handle_playlist_end()
-            return
-        
-        # 4. Recupera il player attivo e i tempi
+            track = self.playlist[self.current_index]
+            next_track = (
+                self.playlist[self.current_index + 1]
+                if self.current_index + 1 < len(self.playlist)
+                else None
+            )
+
+        # Recupera il player e lo stato di riproduzione.
         player = self.players.active_player()
+        state = player.get_state()
         current_time = player.get_time()
         length = player.get_length()
 
-        # 5. SICUREZZA: Evita divisione per zero o valori negativi prima di aggiornare la UI
-        # Se la lunghezza è 0 o negativa (es. file corrotto o caricamento fallito), esci
+        # Ultima traccia: attendi la fine reale del file e non tentare un fade.
+        if next_track is None:
+            ended_by_time = length > 0 and current_time >= length - 250
+
+            if state == vlc.State.Ended or ended_by_time:
+                self._handle_playlist_end()
+
+            return
+
+        # Per waveform e logica dei fade serve una durata valida.
         if length <= 0:
             return
 
-        # 6. Calcolo frazione per la waveform
-        fraction = current_time / length
-        
-        # Clamp la frazione tra 0.0 e 1.0 per evitare errori di visualizzazione
-        if fraction > 1.0:
-            fraction = 1.0
-        if fraction < 0.0:
-            fraction = 0.0
+        # Aggiorna la posizione della waveform, limitandola all'intervallo 0–1.
+        fraction = max(0.0, min(1.0, current_time / length))
 
-        # 7. Aggiornamento visuale del playhead (Linea rossa)
+        # Aggiornamento visuale del playhead (Linea rossa)
         # Questo aggiornamento è ora sicuro grazie ai controlli precedenti sulla 'length' e 'fraction'
         try:
             if self.players._current == "A":
                 self.deckA.waveform.set_position(fraction)
             else:
                 self.deckB.waveform.set_position(fraction)
-        except Exception as e:
-            # In caso di errore raro nel widget waveform, stampa ma continua
-            # print(f"⚠️ Errore aggiornamenti playhead: {e}")
+        except Exception:
             pass
-		
-        # === GUARDIA VOLUME ===
-        # Fuori dal fade il player attivo deve essere a volume pieno.
-        # Se un EQ/aout ricostruito lo ha lasciato muto, lo recuperiamo.
+
+        # Fuori dal fade, recupera il volume pieno del player attivo se necessario.
         try:
             if player.audio_get_volume() < 100:
                 player.audio_set_volume(100)
         except Exception:
             pass
 
-        # === GUARDIA VOLUME PRE-WARM (FIX WINDOWS) ===
-        # Tra il pre-warm e l'inizio del fade, il player inattivo deve restare muto
+        # Durante il pre-warm, il player inattivo deve restare muto.
         if getattr(self, "prewarmed_path", None) is not None:
             try:
                 inactive = self.players.inactive_player()
@@ -1206,76 +1322,67 @@ class AutoDJWindow(QWidget):
                     inactive.audio_set_volume(0)
             except Exception:
                 pass
-		
-        # --- LOGICA AUTOMATICA DI FADE ---
-        # Calcolo del tempo rimanente reale basato sui trim (end_trim)
-        # Usiamo end_trim perché rappresenta la fine dell'audio utile, escludendo il silenzio finale
-        real_end_ms = int(track.get("end_trim", track["duration"]) * 1000)
-        remaining = real_end_ms - current_time
 
-        # Assicurati che 'remaining' non diventi negativo per errori di calcolo
-        if remaining < 0:
-            remaining = 0
-			
-        # === RILASCIO PROGRESSIVO FX ===
-        # Negli ultimi ~25s l'effetto sfuma invece di essere smontato
-        # bruscamente da prepare() al momento del pre-warm successivo.
-        if (
-            self.fx_enabled
-            and remaining <= self.EQ_RELEASE_BEFORE_MS
-            and not self._eq_release_started
-        ):
-            self._eq_release_started = True
-            self._release_active_eq()
-            
-        # === PRE-WARM AUDIO (FIX WINDOWS) ===
-        # Apre in anticipo lo stream audio della prossima traccia (muta):
-        # se la sessione WASAPI viene creata durante il fade, il driver
-        # puo' interrompere per un attimo lo stream in riproduzione.
-        if next_track and 2000 < remaining < 45000:
+        # Tempo rimanente basato sul trim, usato per la logica dei fade.
+        real_end_ms = int(track.get("end_trim", track["duration"]) * 1000)
+        remaining = max(0, real_end_ms - current_time)
+
+        # Rilascio progressivo dell'effetto negli ultimi secondi del brano.
+        #if (
+         #   self.fx_enabled
+         #   and remaining <= self.EQ_RELEASE_BEFORE_MS
+         #   and not self._eq_release_started
+        #):
+          #  self._eq_release_started = True
+          #  self._release_active_eq()
+
+        # Prepara in anticipo il player inattivo per la prossima traccia.
+        if 2000 < remaining < 45000:
             if getattr(self, "prewarmed_path", None) != next_track["path"]:
-                self.players.prepare(
+                prepared = self.players.prepare(
                     self.players.inactive_player(),
                     next_track["path"]
                 )
-                self.prewarmed_path = next_track["path"]
+
+                if prepared:
+                    self.prewarmed_path = next_track["path"]
+                else:
+                    print("⚠️ Pre-warm della prossima traccia fallito")
 
         if self.auto_fade_enabled:
-            
-            # 🔥 SAFETY NET PRINCIPALE (Ultimi 3 secondi)
+            # Safety fade negli ultimi 3 secondi.
             # Se mancano meno di 3 secondi, FORZA un fade immediato.
             # Questo garantisce il passaggio anche se i calcoli precedenti (smart match) sono falliti.
-            if remaining <= 3000 and remaining > 0:
-                print(f"⚡ SAFETY FADE: Solo {remaining/1000:.1f}s rimasti! Fade immediato.")
-                if not self.fade_running:
-                    self.random_fade(force=True)
-                return # Esci dopo aver attivato il fade
+            if 0 < remaining <= 3000:
+                print(
+                    f"⚡ SAFETY FADE: Solo {remaining / 1000:.1f}s rimasti! "
+                    "Fade immediato."
+                )
+                self.random_fade(force=True)
+                return
 
-            # Fallback a 6 secondi (seconda linea di difesa)
-            if remaining <= 6000:
-                 print(f"⚡ AUTO FADE: 6s threshold - Fade Now")
-                 if not self.fade_running:
-                     self.random_fade(force=True)
-                 return
+            # Seconda linea di sicurezza: fade entro 6 secondi. solo se non c'è già un match programmato.
+            if remaining <= 6000 and not self.fade_pending_match:
+                print("⚡ AUTO FADE: soglia di 6 secondi - avvio fade")
+                self.random_fade(force=True)
+                return
 
-            # Logica "Fade Next Match" (tra 10s e 16s)
-            # Cerca un punto di transizione armonico disponibile entro breve
-            if remaining <= 16000 and remaining > 10000:
-                if not self.fade_running and not getattr(self, 'fade_pending_match', False):
-                    print(f"🕒 AUTO FADE: 16s threshold - Avvio Fade Next Match")
+            # Cerca un match phrase quando restano tra 10 e 16 secondi.
+            if 10000 < remaining <= 16000:
+                if not self.fade_pending_match:
+                    print("🕒 AUTO FADE: avvio Fade Next Match")
                     self.fade_next_match()
                     return
 
-            # Logica "Smart Fade" (cerca il match perfetto in qualsiasi momento precedente)
-            # Questa funzione controlla BPM, Key e armonia per trovare il punto ideale
-            if self.should_start_smart_fade(track, next_track, current_time, remaining):
-                # should_start_smart_fade gestisce i propri log interni
+            # Cerca un match armonico prima delle soglie di sicurezza.
+            if self.should_start_smart_fade(
+                track, next_track, current_time, remaining
+            ):
                 self.random_fade(force=True)
 
         else:
-            # Opzionale: Se Auto Fade è DISATTIVATO, passa al successivo all'ultimo secondo
-            # anche senza spuntare la checkbox "Auto Random Fade".
-            if remaining <= 1000 and not self.fade_running:
+            # Se l'auto-fade è disattivato, passa alla successiva alla fine del brano.
+            if remaining <= 1000:
                 print("⏳ Fine brano, passaggio manuale forzato...")
                 self.random_fade(force=True)
 
@@ -1306,7 +1413,7 @@ class AutoDJWindow(QWidget):
         html_text = """
         <h2 style='text-align:center;'>pyAutoDJ</h2>
         <p style='text-align:center;'>
-            <b>Version:</b> 1.1 rev.7<br><br>
+            <b>Version:</b> 1.2 rev.5<br><br>
             <b>Author:</b> MoonDragon<br><br><br>
             <p>• Vinyl Simulation</p>
             <p>• Waveform Seek</p>
@@ -1378,7 +1485,12 @@ class AutoDJWindow(QWidget):
 
         print(f"Trovati {len(files_to_load)} file audio da caricare")
 
-        self.loading_total += len(files_to_load)
+        # Contatori del lotto appena aggiunto, non cumulativi.
+        self.loading_total = len(files_to_load)
+        self.loading_done = 0
+
+        # Permette di ricostruire la playlist dopo l'analisi di questo lotto.
+        self.dtw_worker_started = False
         self.loading_done = 0
         self.pending_waveforms = len(files_to_load)
 
