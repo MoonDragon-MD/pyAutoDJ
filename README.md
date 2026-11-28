@@ -95,6 +95,18 @@ double click on the Start-portable.bat file
 
 ![pyAutoDJ FX & Controls](https://github.com/MoonDragon-MD/pyAutoDJ/blob/main/img/Schermata3.jpg?raw=true)
 
+### V 1.2
+
+- Fixed issue with audio starting simultaneously after a certain number of songs 
+- Added color highlighting for the currently playing song title
+- The LP animation now stops once the playlist ends
+- You can now add songs even after playing them, which will create a new, complete playlist
+- The LP and tone arm now start moving at the beginning of the fade, not after
+- Fixed the last track pop-up
+- Fixed FX effects that could remain active on the next track 
+- Fixed audio quality during FX (removed the progressive ramp)
+
+
 ### Known Limitations
 
 - Python < 3.6 not supported (f-strings)
